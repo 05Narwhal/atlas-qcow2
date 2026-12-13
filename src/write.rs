@@ -59,6 +59,12 @@ impl Qcow2 {
         let size = self.geo.cluster_size;
         let mut index = st.hint;
         loop {
+            // Counts that keep every cluster up to the end of the file (and past
+            // it) in use are damage, and growing the file to follow them would
+            // allocate without end.
+            if index > round_up(self.file.len(), size)? / size {
+                return Err(bad("the reference counts reach past the end of the file"));
+            }
             if index >= MAX_CLUSTERS {
                 return Err(Error::NoSpace {
                     needed: 1,

@@ -280,3 +280,151 @@ fn an_extended_l2_image_is_refused_for_writing() {
         Err(Error::ReadOnly { .. })
     ));
 }
+
+// ---------------------------------------------------------------------------
+// Hostile bytes: every one of these is an error, none a panic.
+
+fn patched(name: &str, edits: &[(usize, &[u8])]) -> Vec<u8> {
+    let mut bytes = std::fs::read(fixtures().join(name)).unwrap();
+    for (at, with) in edits {
+        bytes[*at..*at + with.len()].copy_from_slice(with);
+    }
+    bytes
+}
+
+fn opens(bytes: Vec<u8>) -> atlas_fs_core::error::Result<Qcow2> {
+    Qcow2::new(Arc::new(MemSource::new(bytes)), None)
+}
+
+#[test]
+fn a_damaged_header_is_an_error() {
+    let name = "v1.1_c65536.qcow2";
+    assert!(opens(vec![0u8; 10]).is_err());
+    assert!(opens(patched(name, &[(0, b"QFI\xfc")])).is_err());
+    assert!(opens(patched(name, &[(4, &9u32.to_be_bytes())])).is_err());
+    assert!(opens(patched(name, &[(20, &8u32.to_be_bytes())])).is_err());
+    assert!(opens(patched(name, &[(20, &22u32.to_be_bytes())])).is_err());
+    // Encrypted.
+    let e = opens(patched(name, &[(32, &1u32.to_be_bytes())])).unwrap_err();
+    assert!(matches!(e, Error::Unsupported(_)));
+    // An L1 table that cannot hold the disk, or lies outside the file.
+    assert!(opens(patched(name, &[(36, &0u32.to_be_bytes())])).is_err());
+    assert!(opens(patched(name, &[(40, &(1u64 << 40).to_be_bytes())])).is_err());
+    assert!(opens(patched(name, &[(48, &(1u64 << 40).to_be_bytes())])).is_err());
+    // An absurd size.
+    assert!(opens(patched(name, &[(24, &u64::MAX.to_be_bytes())])).is_err());
+    // An incompatible feature this crate does not know.
+    let e = opens(patched(name, &[(72, &(1u64 << 40).to_be_bytes())])).unwrap_err();
+    assert!(matches!(e, Error::Unsupported(_)));
+    // A refcount width that does not exist.
+    assert!(opens(patched(name, &[(96, &9u32.to_be_bytes())])).is_err());
+}
+
+#[test]
+fn damaged_tables_fail_the_read_and_the_check_not_the_process() {
+    let name = "v1.1_c65536.qcow2";
+    let good = std::fs::read(fixtures().join(name)).unwrap();
+    let l1_at = u64::from_be_bytes(good[40..48].try_into().unwrap()) as usize;
+    // The first L1 entry points far outside the file.
+    let image = opens(patched(
+        name,
+        &[(l1_at, &(0x8000_0000_0000_0000u64 | (1 << 40)).to_be_bytes())],
+    ))
+    .unwrap();
+    let mut buf = [0u8; 16];
+    assert!(image.read_at(0, &mut buf).is_err());
+    assert!(image.check().unwrap().corruption_count > 0);
+    // Reserved bits in an L1 entry.
+    let image = opens(patched(
+        name,
+        &[(l1_at, &0x0000_0000_0000_0010u64.to_be_bytes())],
+    ))
+    .unwrap();
+    assert!(image.read_at(0, &mut buf).is_err());
+    // Every L1 entry on one table: a loop of references the check must end.
+    let first = u64::from_be_bytes(good[l1_at..l1_at + 8].try_into().unwrap());
+    let l1_len = u32::from_be_bytes(good[36..40].try_into().unwrap()) as usize;
+    let mut edits = Vec::new();
+    for k in 0..l1_len {
+        edits.push((l1_at + 8 * k, first.to_be_bytes()));
+    }
+    let refs: Vec<(usize, &[u8])> = edits.iter().map(|(a, b)| (*a, &b[..])).collect();
+    let image = opens(patched(name, &refs)).unwrap();
+    let _ = image.check();
+}
+
+#[test]
+fn a_compressed_cluster_that_is_garbage_is_an_error() {
+    let name = "comp_zlib.qcow2";
+    let good = std::fs::read(fixtures().join(name)).unwrap();
+    let image = opens(good.clone()).unwrap();
+    // Find the compressed entry of the first L2 table and break its bytes.
+    let l1_at = u64::from_be_bytes(good[40..48].try_into().unwrap()) as usize;
+    let l2 = (u64::from_be_bytes(good[l1_at..l1_at + 8].try_into().unwrap())
+        & 0x00ff_ffff_ffff_fe00) as usize;
+    let mut broken = good.clone();
+    let mut hit = false;
+    for k in 0..(1usize << 16) / 8 {
+        let word = u64::from_be_bytes(good[l2 + 8 * k..l2 + 8 * k + 8].try_into().unwrap());
+        if word >> 62 & 1 == 1 {
+            let x = 62 - (16 - 8);
+            let host = (word & ((1u64 << x) - 1)) as usize;
+            for b in &mut broken[host..host + 64] {
+                *b = 0xff;
+            }
+            hit = true;
+            let broken = opens(broken.clone()).unwrap();
+            let mut cluster = vec![0u8; 1 << 16];
+            assert!(broken.read_at((k as u64) << 16, &mut cluster).is_err());
+            break;
+        }
+    }
+    assert!(hit);
+    drop(image);
+}
+
+#[test]
+fn a_dirty_image_with_counts_behind_its_tables_is_not_written() {
+    let name = "v1.1_c65536.qcow2";
+    let good = std::fs::read(fixtures().join(name)).unwrap();
+    // Dirty, and the count of cluster 5 (a data cluster) set to 0.
+    let rt = u64::from_be_bytes(good[48..56].try_into().unwrap()) as usize;
+    let block = u64::from_be_bytes(good[rt..rt + 8].try_into().unwrap()) as usize;
+    let mut bad = good.clone();
+    bad[72..80].copy_from_slice(&1u64.to_be_bytes());
+    bad[block + 10..block + 12].copy_from_slice(&0u16.to_be_bytes());
+    let target: Arc<dyn BlockTarget> = Arc::new(MemTarget::new(bad.clone()));
+    assert!(matches!(
+        Qcow2::new_writable(target, None),
+        Err(Error::ReadOnly { .. })
+    ));
+    // Read only, it still opens.
+    assert!(opens(bad).is_ok());
+    // Dirty with sound counts: opens for writing and the bit is cleared.
+    let mut dirty = good.clone();
+    dirty[72..80].copy_from_slice(&1u64.to_be_bytes());
+    let mem = Arc::new(MemTarget::new(dirty));
+    let as_target: Arc<dyn BlockTarget> = mem.clone();
+    Qcow2::new_writable(as_target, None).unwrap();
+    assert_eq!(&mem.snapshot()[72..80], &[0u8; 8]);
+}
+
+#[test]
+fn counts_that_fill_the_whole_address_space_end_the_allocator_with_an_error() {
+    // Found by the fuzz target: every count full, so the next free cluster
+    // was far past the end of the file and the file was made that long.
+    let name = "v1.1_c65536.qcow2";
+    let good = std::fs::read(fixtures().join(name)).unwrap();
+    let rt = u64::from_be_bytes(good[48..56].try_into().unwrap()) as usize;
+    let block = u64::from_be_bytes(good[rt..rt + 8].try_into().unwrap()) as usize;
+    let mut bad = good.clone();
+    for b in &mut bad[block..block + 65536] {
+        *b = 0xff;
+    }
+    let mem = Arc::new(MemTarget::new(bad));
+    let as_target: Arc<dyn BlockTarget> = mem.clone();
+    let image = Qcow2::new_writable(as_target, None).unwrap();
+    let before = mem.snapshot().len();
+    assert!(image.write_at(1 << 20, &[1u8; 100]).is_err());
+    assert!(mem.snapshot().len() <= before + (1 << 20));
+}
