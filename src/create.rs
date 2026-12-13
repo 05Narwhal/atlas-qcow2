@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Julian A. Loy.
 
+// Values that come from the disk go through `num::{add, sub, mul}`. What is
+// left in this file is division and remainder by the cluster size (a power of
+// two the header check allows, never zero) and counters bounded by the length
+// of a buffer.
+#![allow(clippy::arithmetic_side_effects)]
+
 //! Making a new, empty image.
 
 use atlas_fs_core::error::{Error, Result};

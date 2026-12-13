@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Julian A. Loy.
 
+// Values that come from the disk go through `num::{add, sub, mul}`. What is
+// left in this file is division and remainder by the cluster size (a power of
+// two the header check allows, never zero) and counters bounded by the length
+// of a buffer.
+#![allow(clippy::arithmetic_side_effects)]
+
 //! Reference counts: reading them, and changing one entry at a time.
 
 use atlas_fs_core::error::Result;
@@ -26,7 +32,7 @@ impl Qcow2 {
             return Ok(None);
         }
         let size = self.geo.cluster_size;
-        if offset % size != 0 || add(offset, size)? > self.file.len() {
+        if !offset.is_multiple_of(size) || add(offset, size)? > self.file.len() {
             return Err(bad("a refcount table entry points outside the file"));
         }
         Ok(Some(offset))

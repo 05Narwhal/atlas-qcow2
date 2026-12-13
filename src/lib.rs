@@ -76,6 +76,8 @@ mod snapshot;
 mod write;
 
 #[cfg(test)]
+mod cut_tests;
+#[cfg(test)]
 mod tests;
 
 pub use check::CheckReport;

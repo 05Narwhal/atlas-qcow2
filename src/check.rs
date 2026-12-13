@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Julian A. Loy.
 
+// Values that come from the disk go through `num::{add, sub, mul}`. What is
+// left in this file is division and remainder by the cluster size (a power of
+// two the header check allows, never zero) and counters bounded by the length
+// of a buffer.
+#![allow(clippy::arithmetic_side_effects)]
+
 //! A consistency check: every reference to a cluster is counted again from
 //! the tables and compared with the reference counts the image stores.
 
@@ -46,7 +52,14 @@ impl CheckReport {
 /// The clusters referenced, one entry per reference.
 struct Refs {
     list: Vec<u64>,
+    /// L2 entries looked at so far.
+    visited: u64,
 }
+
+/// Most references and L2 entries one check follows; a damaged table can
+/// point many L1 entries at one L2 table, and the check must end.
+const MAX_REFS: usize = 1 << 24;
+const MAX_VISITED: u64 = 1 << 27;
 
 impl Qcow2 {
     /// Counts the references to every cluster from the header, the tables
@@ -56,7 +69,10 @@ impl Qcow2 {
         let mut report = CheckReport::default();
         let size = self.geo.cluster_size;
         let file_len = self.file.len();
-        let mut refs = Refs { list: vec![0] };
+        let mut refs = Refs {
+            list: vec![0],
+            visited: 0,
+        };
 
         // The refcount table and its blocks.
         let table_at = st.rc_table_offset;
@@ -72,7 +88,7 @@ impl Qcow2 {
             if offset == 0 {
                 continue;
             }
-            if offset % size != 0 || add(offset, size)? > file_len {
+            if !offset.is_multiple_of(size) || add(offset, size)? > file_len {
                 report.corrupt(format!("refcount block {slot} lies outside the file"));
                 continue;
             }
@@ -155,7 +171,10 @@ impl Qcow2 {
         let in_file = offset
             .checked_add(bytes)
             .is_some_and(|end| end <= self.file.len());
-        if offset % size != 0 || !in_file || u64::from(entries) > crate::header::MAX_L1_ENTRIES {
+        if !offset.is_multiple_of(size)
+            || !in_file
+            || u64::from(entries) > crate::header::MAX_L1_ENTRIES
+        {
             report.corrupt(format!(
                 "a snapshot's L1 table at {offset} lies outside the file"
             ));
@@ -163,9 +182,8 @@ impl Qcow2 {
         }
         let mut raw = vec![0u8; usize::try_from(bytes).ok()?];
         self.file.read_at(offset, &mut raw).ok()?;
-        raw.chunks_exact(8)
-            .map(|chunk| be64(chunk, 0).ok())
-            .collect::<Option<Vec<u64>>>()
+        let (words, _) = raw.as_chunks::<8>();
+        Some(words.iter().map(|w| u64::from_be_bytes(*w)).collect())
     }
 
     /// Counts what the active L1 table (`None`) or a snapshot's reaches.
@@ -196,7 +214,7 @@ impl Qcow2 {
             if l2 == 0 {
                 continue;
             }
-            if l2 % size != 0 || add(l2, size)? > file_len {
+            if !l2.is_multiple_of(size) || add(l2, size)? > file_len {
                 report.corrupt(format!("L1 entry {slot} points outside the file"));
                 continue;
             }
@@ -204,6 +222,12 @@ impl Qcow2 {
             if active && entry & COPIED != 0 && self.rc_get(st, l2 / size)? != 1 {
                 report.corrupt(format!(
                     "L1 entry {slot} is marked copied but its table is not counted once"
+                ));
+            }
+            refs.visited = refs.visited.saturating_add(self.geo.l2_entries);
+            if refs.visited > MAX_VISITED || refs.list.len() > MAX_REFS {
+                return Err(atlas_fs_core::error::Error::unsupported(
+                    "an image with too many references to check",
                 ));
             }
             let table = self.l2_table(st, l2)?;

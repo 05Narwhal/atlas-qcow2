@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Julian A. Loy.
 
+// Values that come from the disk go through `num::{add, sub, mul}`. What is
+// left in this file is division and remainder by the cluster size (a power of
+// two the header check allows, never zero) and counters bounded by the length
+// of a buffer.
+#![allow(clippy::arithmetic_side_effects)]
+
 //! An opened image: tables, mapping of guest clusters and reading.
 
 use std::collections::HashMap;
@@ -185,7 +191,7 @@ impl Qcow2 {
             return Ok(found.clone());
         }
         let size = self.geo.cluster_size;
-        if offset % size != 0 || offset < size || add(offset, size)? > self.file.len() {
+        if !offset.is_multiple_of(size) || offset < size || add(offset, size)? > self.file.len() {
             return Err(bad_at(offset, "an L2 table lies outside the file"));
         }
         let mut bytes = vec![0u8; to_usize(size)?];
@@ -211,7 +217,7 @@ impl Qcow2 {
             return Err(bad("an L1 entry has reserved bits set"));
         }
         let offset = entry & OFFSET_MASK;
-        if offset != 0 && offset % self.geo.cluster_size != 0 {
+        if offset != 0 && !offset.is_multiple_of(self.geo.cluster_size) {
             return Err(bad_at(offset, "an L2 table is not cluster aligned"));
         }
         Ok(offset)
@@ -254,7 +260,7 @@ impl Qcow2 {
         if reserved != 0 {
             return Err(bad("an L2 entry has reserved bits set"));
         }
-        if host % self.geo.cluster_size != 0 {
+        if !host.is_multiple_of(self.geo.cluster_size) {
             return Err(bad_at(host, "a data cluster is not cluster aligned"));
         }
         if self.geo.extended {
@@ -273,6 +279,19 @@ impl Qcow2 {
             return Ok(Map::Unallocated);
         }
         Ok(Map::Data(host))
+    }
+
+    /// Reads data of the image file at `at`. What lies past the end of the
+    /// file reads as zeros, as qemu reads a last cluster it never filled.
+    pub(crate) fn read_host(&self, at: u64, out: &mut [u8]) -> Result<()> {
+        let available = self.file.len().saturating_sub(at);
+        let take = to_usize(available.min(out.len() as u64))?;
+        let (head, tail) = out.split_at_mut(take);
+        if !head.is_empty() {
+            self.file.read_at(at, head)?;
+        }
+        tail.fill(0);
+        Ok(())
     }
 
     /// Fills `out` from the backing file (or zeros) at guest offset `at`.
@@ -346,13 +365,7 @@ impl Qcow2 {
                 out.fill(0);
                 Ok(())
             }
-            Map::Data(host) => {
-                let at = add(host, within)?;
-                if add(at, out.len() as u64)? > self.file.len() {
-                    return Err(bad_at(host, "a data cluster lies outside the file"));
-                }
-                self.file.read_at(at, out)
-            }
+            Map::Data(host) => self.read_host(add(host, within)?, out),
             Map::Compressed { host, len } => {
                 let bytes = self.decompress(cluster, host, len)?;
                 let from = to_usize(within)?;
@@ -389,11 +402,7 @@ impl Qcow2 {
             if bits >> 32 & flag != 0 {
                 part.fill(0);
             } else if bits & flag != 0 {
-                let at = add(host, pos)?;
-                if add(at, take as u64)? > self.file.len() {
-                    return Err(bad_at(host, "a data cluster lies outside the file"));
-                }
-                self.file.read_at(at, part)?;
+                self.read_host(add(host, pos)?, part)?;
             } else {
                 self.read_backing(add(guest, done as u64)?, part)?;
             }
@@ -503,9 +512,8 @@ fn read_u64s(file: &dyn BlockSource, offset: u64, count: u64) -> Result<Vec<u64>
     }
     let mut raw = vec![0u8; to_usize(bytes)?];
     file.read_at(offset, &mut raw)?;
-    raw.chunks_exact(8)
-        .map(|chunk| be64(chunk, 0))
-        .collect::<Result<Vec<u64>>>()
+    let (words, _) = raw.as_chunks::<8>();
+    Ok(words.iter().map(|w| u64::from_be_bytes(*w)).collect())
 }
 
 /// Opens the backing chain of the image at `path`.

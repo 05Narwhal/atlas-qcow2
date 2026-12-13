@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Julian A. Loy.
 
+// Values that come from the disk go through `num::{add, sub, mul}`. What is
+// left in this file is division and remainder by the cluster size (a power of
+// two the header check allows, never zero) and counters bounded by the length
+// of a buffer.
+#![allow(clippy::arithmetic_side_effects)]
+
 //! The qcow2 header, its extensions and the geometry that follows from it.
 
 use atlas_fs_core::error::{CorruptKind, Corruption, Error, Location, Result};
@@ -229,7 +235,9 @@ pub(crate) fn parse(src: &dyn BlockSource) -> Result<Header> {
         autoclear = be64(&fixed, 88)?;
         refcount_order = be32(&fixed, 96)?;
         header_length = be32(&fixed, 100)?;
-        if header_length < 104 || header_length % 8 != 0 || u64::from(header_length) > cluster_size
+        if header_length < 104
+            || !header_length.is_multiple_of(8)
+            || u64::from(header_length) > cluster_size
         {
             return Err(invalid("header_length", u64::from(header_length)));
         }
@@ -268,7 +276,7 @@ pub(crate) fn parse(src: &dyn BlockSource) -> Result<Header> {
         ("l1_table_offset", l1_offset),
         ("refcount_table_offset", refcount_table_offset),
     ] {
-        if offset % cluster_size != 0 || offset < cluster_size {
+        if !offset.is_multiple_of(cluster_size) || offset < cluster_size {
             return Err(invalid(name, offset));
         }
     }

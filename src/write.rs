@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Julian A. Loy.
 
+// Values that come from the disk go through `num::{add, sub, mul}`. What is
+// left in this file is division and remainder by the cluster size (a power of
+// two the header check allows, never zero) and counters bounded by the length
+// of a buffer.
+#![allow(clippy::arithmetic_side_effects)]
+
 //! Writing: allocation, copy on write and the order of the writes.
 //!
 //! Every metadata change is written through, in an order that leaves leaked
@@ -318,10 +324,10 @@ impl Qcow2 {
             let mut bytes = vec![0u8; size_bytes];
             if let Some(backing) = &self.backing {
                 let take = to_usize(backing.len().saturating_sub(guest).min(size))?;
-                if let Some(head) = bytes.get_mut(..take) {
-                    if !head.is_empty() {
-                        backing.read_at(guest, head)?;
-                    }
+                if let Some(head) = bytes.get_mut(..take)
+                    && !head.is_empty()
+                {
+                    backing.read_at(guest, head)?;
                 }
             }
             Ok(bytes)
@@ -347,7 +353,7 @@ impl Qcow2 {
                     Vec::new()
                 } else {
                     let mut old = vec![0u8; size_bytes];
-                    self.file.read_at(host, &mut old)?;
+                    self.read_host(host, &mut old)?;
                     old
                 };
                 let bytes = content(Some(bytes))?;
