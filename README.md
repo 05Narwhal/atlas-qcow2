@@ -17,11 +17,11 @@ println!("{} bytes of disk", disk.len());
 |---|---|
 | Versions | 2 and 3; cluster sizes 512 B to 2 MiB; refcount widths 1 to 64 bits |
 | Reading | L1/L2 tables, zero clusters, compressed clusters (zlib as raw deflate, zstd), extended L2 with subclusters, backing files read through the chain (relative or absolute names, `raw` or `qcow2`), internal snapshots listed |
-| Writing | allocate on write; a cluster shared with a snapshot, a compressed cluster, a zero cluster and a cluster only the backing file has are copied before they change; the refcount table and its blocks grow as the file does |
+| Writing | allocate on write (with extended L2 a write replaces the whole cluster and marks every subcluster allocated); a cluster shared with a snapshot, a compressed cluster, a zero cluster and a cluster only the backing file has are copied before they change; the refcount table and its blocks grow as the file does |
 | Crash safety | a cluster is counted before it is used, its data is durable before the table entry that reaches it, and a cluster is released only after the entry that stopped reaching it is durable: a cut leaves leaked space, never an under-counted cluster (`qemu-img check` exit 3 at worst) |
 | Check | `Qcow2::check` counts every reference again from the header, the tables and every snapshot, and compares with the stored refcounts |
 | Create | `create` makes an empty image (version 2 or 3, any cluster size, an optional backing file name) |
-| Refused | encrypted images, external data files (an error to open); extended L2 images, images with persistent bitmaps, images marked corrupt, and dirty images whose refcounts are behind their tables (read-only: `Error::ReadOnly` with the reason) |
+| Refused | encrypted images, external data files (an error to open); images with persistent bitmaps, images marked corrupt, and dirty images whose refcounts are behind their tables (read-only: `Error::ReadOnly` with the reason) |
 
 Every length, offset and count read from the file is validated before use; the parsers return errors and never panic.
 

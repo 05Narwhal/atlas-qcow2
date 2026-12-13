@@ -202,7 +202,7 @@ fn copy_of(name: &str) -> (Arc<MemTarget>, Option<Arc<dyn BlockSource>>) {
     let target = Arc::new(MemTarget::new(bytes));
     let backing: Option<Arc<dyn BlockSource>> = match name {
         "over.qcow2" => Some(crate::open(&fixtures().join("v1.1_c65536.qcow2")).unwrap()),
-        "overraw.qcow2" => Some(Arc::new(MemSource::new(
+        "overraw.qcow2" | "v2raw.qcow2" => Some(Arc::new(MemSource::new(
             std::fs::read(fixtures().join("base.raw")).unwrap(),
         ))),
         _ => None,
@@ -272,13 +272,25 @@ fn a_snapshot_keeps_its_clusters_when_the_image_is_written() {
 }
 
 #[test]
-fn an_extended_l2_image_is_refused_for_writing() {
+fn an_extended_l2_image_is_written_whole_clusters_at_a_time() {
     let (target, _) = copy_of("ext2.qcow2");
-    let as_target: Arc<dyn BlockTarget> = target;
-    assert!(matches!(
-        Qcow2::new_writable(as_target, None),
-        Err(Error::ReadOnly { .. })
-    ));
+    let as_target: Arc<dyn BlockTarget> = target.clone();
+    let image = Qcow2::new_writable(as_target, None).unwrap();
+    let mut model = read_all(&image);
+    // Inside one subcluster, across subclusters, over a zeroed run, and over
+    // the cluster that was never written.
+    for (at, len, byte) in [
+        (2500usize, 700usize, 0x41u8),
+        (100_000, 5000, 0x42),
+        (1_500_000, 3, 0x43),
+        (0, 70_000, 0x44),
+    ] {
+        image.write_at(at as u64, &vec![byte; len]).unwrap();
+        model[at..at + len].fill(byte);
+        assert!(read_all(&image) == model, "after the write at {at}");
+        let report = image.check().unwrap();
+        assert_eq!(report.corruption_count, 0, "{report:?}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -427,4 +439,69 @@ fn counts_that_fill_the_whole_address_space_end_the_allocator_with_an_error() {
     let before = mem.snapshot().len();
     assert!(image.write_at(1 << 20, &[1u8; 100]).is_err());
     assert!(mem.snapshot().len() <= before + (1 << 20));
+}
+
+#[test]
+fn a_version_2_image_names_its_backing_format_too() {
+    // qemu writes the backing format extension at offset 72 in version 2
+    // as well. A raw backing disk whose first bytes look like a qcow2 header
+    // must stay a raw disk.
+    let dir = std::env::temp_dir().join(format!("atlas-qcow2-v2raw-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(fixtures().join("v2raw.qcow2"), dir.join("v2raw.qcow2")).unwrap();
+    let mut base = std::fs::read(fixtures().join("base.raw")).unwrap();
+    base[..4].copy_from_slice(b"QFI\xfb");
+    base[4..8].copy_from_slice(&3u32.to_be_bytes());
+    std::fs::write(dir.join("base.raw"), &base).unwrap();
+    let disk = crate::open(&dir.join("v2raw.qcow2")).unwrap();
+    let mut head = [0u8; 8];
+    disk.read_at(0, &mut head).unwrap();
+    assert_eq!(&head[..4], b"QFI\xfb");
+    let header = crate::Qcow2::new(
+        Arc::new(atlas_fs_core::io::file::FileSource::open(&dir.join("v2raw.qcow2")).unwrap()),
+        None,
+    )
+    .unwrap();
+    assert_eq!(header.header().backing_format.as_deref(), Some("raw"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_shared_l2_table_is_copied_before_it_changes() {
+    // `snaplast.qcow2` was snapshotted as qemu's last act: its L2 tables
+    // are still shared with the snapshot, so the first write copies one.
+    let (target, _) = copy_of("snaplast.qcow2");
+    let as_target: Arc<dyn BlockTarget> = target.clone();
+    let image = Qcow2::new_writable(as_target, None).unwrap();
+    let before = image.lock().unwrap().l1.clone();
+    let shared = before[0] & 0x00ff_ffff_ffff_fe00;
+    assert_ne!(shared, 0);
+    assert_eq!(
+        image
+            .rc_get(&mut image.lock().unwrap(), shared / 65536)
+            .unwrap(),
+        2
+    );
+    let original = read_all(&image);
+    image.write_at(1000, &[0x5c; 5000]).unwrap();
+    let after = image.lock().unwrap().l1.clone();
+    assert_ne!(
+        after[0] & 0x00ff_ffff_ffff_fe00,
+        shared,
+        "the shared table was written in place"
+    );
+    assert_eq!(
+        image
+            .rc_get(&mut image.lock().unwrap(), shared / 65536)
+            .unwrap(),
+        1
+    );
+    let report = image.check().unwrap();
+    assert_eq!(report.corruption_count, 0, "{report:?}");
+    // The snapshot still reaches the old data: its disk is the old one.
+    let snapshot_l1 = image.snapshots().unwrap()[0].l1_offset;
+    assert_ne!(snapshot_l1, 0);
+    let mut now = original.clone();
+    now[1000..6000].fill(0x5c);
+    assert!(read_all(&image) == now);
 }

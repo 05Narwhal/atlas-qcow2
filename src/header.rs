@@ -342,7 +342,7 @@ pub(crate) fn parse(src: &dyn BlockSource) -> Result<Header> {
     }
 
     // The extensions follow the header, inside the first cluster.
-    if version == 3 {
+    {
         let area_end = cluster_size.min(file_len);
         let mut at = u64::from(header_length);
         for _ in 0..MAX_EXTENSIONS {

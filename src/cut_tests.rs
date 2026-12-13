@@ -31,7 +31,7 @@ struct Start {
 fn fixture(name: &str) -> Start {
     let backing: Option<Arc<dyn BlockSource>> = match name {
         "over.qcow2" => Some(crate::open(&fixtures().join("v1.1_c65536.qcow2")).unwrap()),
-        "overraw.qcow2" => Some(Arc::new(MemSource::new(
+        "overraw.qcow2" | "v2raw.qcow2" => Some(Arc::new(MemSource::new(
             std::fs::read(fixtures().join("base.raw")).unwrap(),
         ))),
         _ => None,
@@ -229,4 +229,19 @@ fn cut_a_partial_write_over_a_cluster_only_the_backing_has() {
 fn cut_a_partial_write_into_a_zero_cluster() {
     let start = fixture("v1.1_c4096.qcow2");
     cut_write("zero", &start, 300 * 1024 + 10, &pattern(2_000, 23));
+}
+
+#[test]
+fn cut_a_write_that_copies_a_shared_l2_table() {
+    let start = fixture("snaplast.qcow2");
+    cut_write("sharedl2", &start, 1_000, &pattern(5_000, 29));
+    let start = fixture("v2raw.qcow2");
+    cut_write("v2backing", &start, 69_000, &pattern(6_000, 31));
+}
+
+#[test]
+fn cut_a_write_into_an_extended_l2_image() {
+    let start = fixture("ext2.qcow2");
+    cut_write("extl2", &start, 2_500, &pattern(700, 37));
+    cut_write("extl2b", &start, 100_000, &pattern(30_000, 41));
 }

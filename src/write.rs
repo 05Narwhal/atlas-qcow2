@@ -31,6 +31,19 @@ struct Pending {
     l2: u64,
     index: u64,
     word: u64,
+    /// The subcluster bitmap of an extended L2 entry (written with the word).
+    bitmap: Option<u64>,
+}
+
+impl Pending {
+    fn plain(l2: u64, index: u64, word: u64) -> Self {
+        Self {
+            l2,
+            index,
+            word,
+            bitmap: None,
+        }
+    }
 }
 
 impl Qcow2 {
@@ -238,13 +251,26 @@ impl Qcow2 {
         Ok(())
     }
 
-    /// Writes the L2 entry now, and in the cache.
-    fn put_l2(&self, st: &mut State, l2: u64, index: u64, word: u64) -> Result<()> {
-        let at = add(l2, mul(index, 8)?)?;
-        self.writer()?.write_at(at, &word.to_be_bytes())?;
+    /// Writes the L2 entry now, and in the cache. With extended L2 the entry
+    /// is 16 bytes: the word and the subcluster bitmap, in one write.
+    fn put_l2(&self, st: &mut State, l2: u64, entry: &Pending) -> Result<()> {
+        let width: u64 = if self.geo.extended { 16 } else { 8 };
+        let at = add(l2, mul(entry.index, width)?)?;
+        let word = entry.word & (OFFSET_MASK | COPIED);
+        let mut raw = [0u8; 16];
+        put64(&mut raw, 0, word)?;
+        put64(&mut raw, 8, entry.bitmap.unwrap_or(0))?;
+        let used = raw
+            .get(..to_usize(width)?)
+            .ok_or_else(|| bad("an L2 entry"))?;
+        self.writer()?.write_at(at, used)?;
         if let Some(table) = st.l2.get_mut(&l2) {
             let bytes = std::sync::Arc::make_mut(table);
-            put64(bytes, to_usize(mul(index, 8)?)?, word)?;
+            let from = to_usize(mul(entry.index, width)?)?;
+            bytes
+                .get_mut(from..from + used.len())
+                .ok_or_else(|| bad("an L2 entry"))?
+                .copy_from_slice(used);
         }
         Ok(())
     }
@@ -307,6 +333,18 @@ impl Qcow2 {
         let l2 = self.ensure_l2(st, cluster)?;
         let index = cluster % self.geo.l2_entries;
         let map = self.resolve(st, cluster)?;
+        if self.geo.extended {
+            return self.write_extended(
+                st,
+                cluster,
+                within,
+                segment,
+                (l2, index),
+                map,
+                pending,
+                frees,
+            );
+        }
         let full = segment.len() == size_bytes;
         let guest = mul(cluster, size)?;
         let from = to_usize(within)?;
@@ -364,31 +402,19 @@ impl Qcow2 {
                 };
                 let bytes = content(Some(bytes))?;
                 let new = new_cluster(st, &bytes)?;
-                pending.push(Pending {
-                    l2,
-                    index,
-                    word: new | COPIED,
-                });
+                pending.push(Pending::plain(l2, index, new | COPIED));
                 frees.push(host / size);
             }
             Map::Zero(host) => {
                 if host != 0 && self.rc_get(st, host / size)? == 1 {
                     let bytes = content(None)?;
                     target.write_at(host, &bytes)?;
-                    pending.push(Pending {
-                        l2,
-                        index,
-                        word: host | COPIED,
-                    });
+                    pending.push(Pending::plain(l2, index, host | COPIED));
                     return Ok(());
                 }
                 let bytes = content(None)?;
                 let new = new_cluster(st, &bytes)?;
-                pending.push(Pending {
-                    l2,
-                    index,
-                    word: new | COPIED,
-                });
+                pending.push(Pending::plain(l2, index, new | COPIED));
                 if host != 0 {
                     frees.push(host / size);
                 }
@@ -397,11 +423,7 @@ impl Qcow2 {
                 let old = if full { None } else { Some(from_backing()?) };
                 let bytes = content(old)?;
                 let new = new_cluster(st, &bytes)?;
-                pending.push(Pending {
-                    l2,
-                    index,
-                    word: new | COPIED,
-                });
+                pending.push(Pending::plain(l2, index, new | COPIED));
             }
             Map::Compressed { host, len } => {
                 let old = if full {
@@ -411,20 +433,77 @@ impl Qcow2 {
                 };
                 let bytes = content(old)?;
                 let new = new_cluster(st, &bytes)?;
-                pending.push(Pending {
-                    l2,
-                    index,
-                    word: new | COPIED,
-                });
+                pending.push(Pending::plain(l2, index, new | COPIED));
                 let last = sub(add(host, len)?, 1)? / size;
                 for c in host / size..=last {
                     frees.push(c);
                 }
             }
-            Map::Sub { .. } => {
-                return Err(Error::ReadOnly {
-                    reason: "images with extended L2 (subclusters) are read-only".into(),
-                });
+            Map::Sub { .. } => return Err(bad("a subcluster entry in a plain image")),
+        }
+        Ok(())
+    }
+
+    /// A write into an image with extended L2: the cluster's whole current
+    /// view (zeros, backing data and subclusters included) is read, the
+    /// segment goes over it, and every subcluster becomes allocated. In place
+    /// when this image alone has the cluster, in a new cluster otherwise.
+    #[allow(clippy::too_many_arguments)]
+    fn write_extended(
+        &self,
+        st: &mut State,
+        cluster: u64,
+        within: u64,
+        segment: &[u8],
+        (l2, index): (u64, u64),
+        map: Map,
+        pending: &mut Vec<Pending>,
+        frees: &mut Vec<u64>,
+    ) -> Result<()> {
+        let target = self.writer()?;
+        let size = self.geo.cluster_size;
+        let size_bytes = to_usize(size)?;
+        let from = to_usize(within)?;
+        let mut bytes = vec![0u8; size_bytes];
+        if segment.len() != size_bytes {
+            self.read_part(map, cluster, 0, &mut bytes)?;
+        }
+        bytes
+            .get_mut(from..from + segment.len())
+            .ok_or_else(|| bad("a write past its cluster"))?
+            .copy_from_slice(segment);
+        let all = Some(0x0000_0000_ffff_ffff);
+        if let Map::Sub { host, .. } = map
+            && host != 0
+        {
+            match self.rc_get(st, host / size)? {
+                0 => return Err(bad("a data cluster is not counted")),
+                1 => {
+                    self.ensure_len(host / size)?;
+                    target.write_at(host, &bytes)?;
+                    pending.push(Pending {
+                        l2,
+                        index,
+                        word: host | COPIED,
+                        bitmap: all,
+                    });
+                    return Ok(());
+                }
+                _ => frees.push(host / size),
+            }
+        }
+        let new = self.alloc_cluster(st)?;
+        target.write_at(new, &bytes)?;
+        pending.push(Pending {
+            l2,
+            index,
+            word: new | COPIED,
+            bitmap: all,
+        });
+        if let Map::Compressed { host, len } = map {
+            let last = sub(add(host, len)?, 1)? / size;
+            for c in host / size..=last {
+                frees.push(c);
             }
         }
         Ok(())
@@ -454,12 +533,7 @@ impl Qcow2 {
         // Counts and data are durable before any entry reaches them.
         target.flush()?;
         for entry in &pending {
-            self.put_l2(
-                st,
-                entry.l2,
-                entry.index,
-                entry.word & (OFFSET_MASK | COPIED),
-            )?;
+            self.put_l2(st, entry.l2, entry)?;
         }
         if !frees.is_empty() {
             target.flush()?;

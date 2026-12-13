@@ -19,7 +19,7 @@
 //! leaves leaked clusters at worst and never a table that points at a
 //! cluster nobody counted. A cluster shared with a snapshot, a compressed
 //! cluster and a cluster that only the backing file has are copied before
-//! they change. Images with extended L2, a bitmaps extension or a dirty
+//! they change. Images with a bitmaps extension, the corrupt bit or a dirty
 //! image whose refcounts are behind its tables are refused for writing.
 //!
 //! ```no_run

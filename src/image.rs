@@ -357,7 +357,13 @@ impl Qcow2 {
     }
 
     /// Reads the part of cluster `cluster` from `within` into `out`.
-    fn read_part(&self, map: Map, cluster: u64, within: u64, out: &mut [u8]) -> Result<()> {
+    pub(crate) fn read_part(
+        &self,
+        map: Map,
+        cluster: u64,
+        within: u64,
+        out: &mut [u8],
+    ) -> Result<()> {
         let guest = add(mul(cluster, self.geo.cluster_size)?, within)?;
         match map {
             Map::Unallocated => self.read_backing(guest, out),
@@ -494,8 +500,6 @@ impl BlockSource for Upcast {
 fn refuse_writing(header: &Header) -> Result<()> {
     let why = if header.incompatible & header::INCOMPAT_CORRUPT != 0 {
         "the image is marked corrupt"
-    } else if header.extended_l2() {
-        "images with extended L2 (subclusters) are read-only"
     } else if header.has_bitmaps {
         "images with persistent dirty bitmaps are read-only"
     } else {
