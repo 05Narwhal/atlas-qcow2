@@ -2,6 +2,8 @@
 
 Read and write QEMU qcow2 disk images (versions 2 and 3) in pure Rust, with no `unsafe` and no QEMU. Part of the [Disk Atlas](https://disk-atlas.julianloy.com/docs) family: an opened image is a `BlockSource` of `atlas-fs-core` (and a `BlockTarget` when opened for writing), so any filesystem reader or writer of the family works on top of it.
 
+## Quick start
+
 ```rust,no_run
 use std::path::Path;
 use atlas_fs_core::io::block::BlockSource;
