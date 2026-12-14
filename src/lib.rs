@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (C) 2026 Julian A. Loy.
 
 //! QEMU qcow2 disk images, versions 2 and 3.
