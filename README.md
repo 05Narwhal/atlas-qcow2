@@ -40,3 +40,15 @@ Versions follow `26.MAJOR.MINOR-STAGE`: the year, the major and minor version, a
 
 Licensed under either of Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE)) or MIT license
 ([LICENSE-MIT](LICENSE-MIT)) at your option.
+## Capabilities
+
+<!-- capabilities:qcow2 -->
+**QEMU qcow2** (image)
+
+| Feature | Read | Write |
+|---|---|---|
+| Browse | generated images (`release:qcow2`) | - |
+| Dynamic image | generated images (`release:qcow2`) | - |
+| Overwrite | - | generated images (`release:qcow2`): qemu-img check: no corruption |
+| Crash safety | - | partial (`release:qcow2`): qemu-img check reports leaks only after cuts (exit 3), as qemu's own writers do |
+<!-- /capabilities:qcow2 -->

@@ -85,3 +85,6 @@ pub use create::{CreateOptions, create};
 pub use header::{Compression, Header};
 pub use image::{Qcow2, open, open_for_writing};
 pub use snapshot::Snapshot;
+
+mod capabilities;
+pub use capabilities::CAPABILITIES;
