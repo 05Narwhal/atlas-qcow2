@@ -539,6 +539,17 @@ fn open_backing(path: &Path, header: &Header, depth: u32) -> Result<Option<Arc<d
     } else {
         path.parent().unwrap_or_else(|| Path::new("")).join(named)
     };
+    // Asked before the path is looked at: looking already reaches a server.
+    if !crate::link::may_follow(path, &full) {
+        return Err(Error::unsupported(format!(
+            "the backing file {name:?} is on another computer or is a device"
+        )));
+    }
+    if std::fs::metadata(&full).is_ok_and(|meta| !meta.is_file()) {
+        return Err(Error::unsupported(format!(
+            "the backing file {name:?} is not a plain file"
+        )));
+    }
     let missing = |error: Error| {
         Error::unsupported(format!(
             "the backing file {} cannot be opened: {error}",

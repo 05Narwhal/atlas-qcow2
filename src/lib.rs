@@ -70,6 +70,7 @@ mod check;
 mod create;
 mod header;
 mod image;
+mod link;
 mod num;
 mod refcount;
 mod snapshot;
