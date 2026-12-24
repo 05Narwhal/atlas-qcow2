@@ -10,6 +10,13 @@ use std::path::Path;
 /// server it names, so this is asked before the path is touched at all.
 pub(crate) fn may_follow(image: &Path, target: &Path) -> bool {
     let target = normal(target);
+    // Elsewhere than Windows, the automounter's folders are the network paths.
+    if cfg!(not(windows))
+        && let Some(theirs) = automounted(&target)
+        && automounted(&normal(image)) != Some(theirs)
+    {
+        return false;
+    }
     if target.starts_with(r"\??\") || target.starts_with(r"\\.\") {
         return false;
     }
@@ -36,6 +43,26 @@ fn normal(path: &Path) -> String {
     }
 }
 
+/// The host of a path into an automounter's folder (`/net/<host>`,
+/// `/Network/Servers/<host>`), where looking is what mounts it. `path` has
+/// backslashes and is taken as written, `..` included.
+fn automounted(path: &str) -> Option<&str> {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.strip_prefix('\\')?.split('\\') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            name => parts.push(name),
+        }
+    }
+    match parts.as_slice() {
+        ["net", host, ..] | ["Network", "Servers", host, ..] => Some(host),
+        _ => None,
+    }
+}
+
 /// The server and share of a UNC path, in lower case.
 fn share(path: &str) -> Option<(String, String)> {
     let mut parts = path.strip_prefix(r"\\")?.split('\\');
@@ -49,6 +76,16 @@ fn share(path: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automounted_hosts_are_seen_through_dot_dot() {
+        assert_eq!(automounted(r"\net\evil\base"), Some("evil"));
+        assert_eq!(automounted(r"\home\u\..\..\net\evil\base"), Some("evil"));
+        assert_eq!(automounted(r"\Network\Servers\evil\base"), Some("evil"));
+        assert_eq!(automounted(r"\home\net\base"), None);
+        let followed = may_follow(Path::new("/home/u/child"), Path::new("/net/evil/base"));
+        assert_eq!(followed, cfg!(windows));
+    }
 
     #[test]
     fn shares_and_devices_are_not_followed() {
