@@ -97,8 +97,9 @@ impl Qcow2 {
     }
 
     /// Opens the image in `target` for reading and writing. Nothing is
-    /// written until the first [`BlockTarget::write_at`]. Fails with
-    /// [`Error::ReadOnly`] when this crate does not write the image.
+    /// written until the first [`BlockTarget::write_at`], except that a dirty
+    /// image that passes [`Qcow2::check`] has its dirty mark cleared. Fails
+    /// with [`Error::ReadOnly`] when this crate does not write the image.
     pub fn new_writable(
         target: Arc<dyn BlockTarget>,
         backing: Option<Arc<dyn BlockSource>>,
@@ -108,7 +109,9 @@ impl Qcow2 {
     }
 
     /// Whether the image in `file` can be written by this crate, or the
-    /// reason it cannot. Reads only.
+    /// reason it cannot. Reads the header only, so a dirty image whose
+    /// reference counts are behind its tables is refused later, at opening.
+    /// Writes nothing.
     pub fn check_writable(file: &dyn BlockSource) -> Result<()> {
         let header = header::parse(file)?;
         refuse_writing(&header)
